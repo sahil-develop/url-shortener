@@ -1,8 +1,10 @@
 import random
 import string
 from datetime import datetime, timezone
+from typing import List
 
 from fastapi import FastAPI, Depends, HTTPException
+from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
 import models
@@ -60,6 +62,42 @@ def build_url_response(url: models.URL) -> schemas.URLResponse:
     )
 
 
+# ── Redirect ──────────────────────────────────────────────────────────────────
+
+@app.get(
+    "/{short_code}",
+    summary="Redirect to original URL",
+    description="Redirects to the original URL associated with the given short code or custom alias.",
+    response_description="Redirects (HTTP 307) to the original URL",
+    tags=["Redirect"],
+    status_code=307,
+)
+def redirect_to_url(short_code: str, db: Session = Depends(get_db)):
+    url = (
+        db.query(models.URL)
+        .filter(
+            (models.URL.short_code == short_code) | (models.URL.custom_alias == short_code)
+        )
+        .first()
+    )
+
+    if not url:
+        raise HTTPException(status_code=404, detail="Short URL not found")
+
+    if not url.is_active:
+        raise HTTPException(status_code=410, detail="This short URL has been disabled")
+
+    if url.expires_at and url.expires_at < datetime.now(timezone.utc):
+        raise HTTPException(status_code=410, detail="This short URL has expired")
+
+    url.clicks += 1
+    db.commit()
+
+    return RedirectResponse(url=url.original_url, status_code=307)
+
+
+# ── URL Management ────────────────────────────────────────────────────────────
+
 @app.post(
     "/api/shorten",
     response_model=schemas.URLResponse,
@@ -91,6 +129,26 @@ def create_short_url(payload: schemas.URLCreate, db: Session = Depends(get_db)):
     db.refresh(url)
 
     return build_url_response(url)
+
+
+@app.get(
+    "/api/urls",
+    response_model=List[schemas.URLResponse],
+    summary="List all short URLs",
+    description="Retrieve a paginated list of all shortened URLs.",
+    tags=["URLs"],
+)
+def list_urls(
+    skip: int = 0,
+    limit: int = 20,
+    active_only: bool = False,
+    db: Session = Depends(get_db),
+):
+    query = db.query(models.URL)
+    if active_only:
+        query = query.filter(models.URL.is_active == True)
+    urls = query.order_by(models.URL.created_at.desc()).offset(skip).limit(limit).all()
+    return [build_url_response(u) for u in urls]
 
 
 @app.get(
